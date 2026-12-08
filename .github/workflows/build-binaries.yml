@@ -1,7 +1,17 @@
-# Builds source tarball, Linux binary (Ubuntu Noble), and Windows binary, then
-# publishes all three to ak-finccam/r-packages as a drat-style CRAN repository.
-# drat publishes the source tarball and the Windows binary. The Linux binary
-# goes to bin/linux/noble/4.5/src/contrib, where renv looks for it.
+# Builds the source tarball, and a Linux binary (Ubuntu Noble) and a Windows binary for each R
+# minor version in the matrices below. Publishes them to ak-finccam/r-packages, a CRAN-like
+# repository:
+#
+#   source tarball   src/contrib
+#   Windows binary   bin/windows/contrib/<R minor version>
+#   Linux binary     bin/linux/noble/<R minor version>/src/contrib (where renv looks for it)
+#
+# The publish job adds only files that do not exist yet. It never replaces a published file.
+# The nix setup of finccam-engine stores the hash of the source tarball, so a rebuilt tarball
+# would break it. So:
+#   - To publish a change to the package, raise the version in DESCRIPTION.
+#   - To add binaries for a new R minor version, add it to both matrices and run the workflow.
+#     It publishes the missing binaries of the current version and leaves the rest untouched.
 #
 # Prerequisites:
 #   - Public GitHub repo ak-finccam/r-packages with GitHub Pages enabled
@@ -15,6 +25,9 @@ on:
   push:
     branches: [feature/bql-finccam]
   workflow_dispatch:
+
+# A second run waits for the first, so that it sees the files the first run published.
+concurrency: publish
 
 jobs:
   build-source:
@@ -37,17 +50,21 @@ jobs:
         with:
           name: source
           path: "*.tar.gz"
+          if-no-files-found: error
 
   build-linux-binary:
-    # The publish job puts this binary in bin/linux/noble/4.5. If you change the
-    # runner or the R minor version, the binary needs its own folder.
+    strategy:
+      fail-fast: false
+      matrix:
+        r: ["4.5", "4.6"]
+    # The binary is for Ubuntu Noble. Another runner needs another folder in r-packages.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: r-lib/actions/setup-r@v2
         with:
-          r-version: "4.5"
+          r-version: ${{ matrix.r }}
 
       - name: Install build dependencies
         run: install.packages(c("Rcpp", "BH", "simplermarkdown"))
@@ -60,20 +77,24 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-binary
+          name: linux-binary-${{ matrix.r }}
           # R CMD INSTALL --build on Linux produces a binary .tar.gz
           # (distinct from the source tarball — it contains compiled .so files)
           path: "*_R_x86_64-pc-linux-gnu.tar.gz"
           if-no-files-found: error
 
   build-windows-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        r: ["4.5", "4.6"]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: r-lib/actions/setup-r@v2
         with:
-          r-version: "4.5"
+          r-version: ${{ matrix.r }}
 
       - name: Install build dependencies
         run: install.packages(c("Rcpp", "BH", "simplermarkdown"))
@@ -87,8 +108,9 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-binary
+          name: windows-binary-${{ matrix.r }}
           path: "*.zip"
+          if-no-files-found: error
 
   publish:
     needs: [build-source, build-linux-binary, build-windows-binary]
@@ -108,41 +130,68 @@ jobs:
         with:
           r-version: "4.5"
 
-      - name: Install drat
-        run: install.packages("drat")
-        shell: Rscript {0}
-
-      - name: Publish source tarball and Windows binary with drat
-        run: |
-          for f in artifacts/source/*.tar.gz artifacts/windows-binary/*.zip; do
-            Rscript -e "drat::insertPackage('$f', repodir='r-packages', commit=FALSE)"
-          done
-        shell: bash
-
-      # drat would treat the Linux binary as a source package and put it in
-      # src/contrib, where renv never looks. renv reads Linux binaries from
-      # bin/linux/<distribution>/<R minor version>/src/contrib, named like
-      # source packages.
-      - name: Publish Linux binary
+      # Copies each file to its folder, unless the folder already has a file of that name.
+      # Then rebuilds the index of each folder that got a new file.
+      - name: Add new files and rebuild indexes
         run: |
           shopt -s nullglob
-          binaries=(artifacts/linux-binary/*_R_x86_64-pc-linux-gnu.tar.gz)
-          if [ "${#binaries[@]}" -ne 1 ]; then
-            echo "::error::Expected one Linux binary, found ${#binaries[@]}"
-            exit 1
-          fi
-          binary="${binaries[0]}"
+          changed=()
 
-          description=$(tar -xzOf "$binary" Rblpapi/DESCRIPTION)
-          if ! grep -q '^Built: ' <<< "$description"; then
-            echo "::error::$binary has no Built field in its DESCRIPTION"
-            exit 1
-          fi
+          # $1: the file to publish. $2: the folder in r-packages. $3: its name there.
+          publish() {
+            local target="r-packages/$2/$3"
+            if [ -e "$target" ]; then
+              echo "::notice::$2/$3 is already published. It stays unchanged."
+              return
+            fi
+            mkdir -p "r-packages/$2"
+            cp "$1" "$target"
+            echo "Published $2/$3"
+            changed+=("$2")
+          }
 
-          contrib=r-packages/bin/linux/noble/4.5/src/contrib
-          mkdir -p "$contrib"
-          cp "$binary" "$contrib/$(basename "$binary" _R_x86_64-pc-linux-gnu.tar.gz).tar.gz"
-          Rscript -e 'tools::write_PACKAGES("'"$contrib"'", type = "source", latestOnly = FALSE, addFiles = TRUE, fields = "Built")'
+          # $1: the artifact folder. Fails unless it holds exactly one file of the given pattern.
+          single() {
+            local files=("$1"/$2)
+            if [ "${#files[@]}" -ne 1 ]; then
+              echo "::error::Expected one $2 in $1, found ${#files[@]}" >&2
+              exit 1
+            fi
+            echo "${files[0]}"
+          }
+
+          source=$(single artifacts/source "Rblpapi_*.tar.gz")
+          publish "$source" src/contrib "$(basename "$source")"
+
+          for folder in artifacts/windows-binary-*; do
+            r=${folder#artifacts/windows-binary-}
+            zip=$(single "$folder" "Rblpapi_*.zip")
+            if ! unzip -p "$zip" Rblpapi/DESCRIPTION | grep -q "^Built: R $r\."; then
+              echo "::error::$zip was not built with R $r"
+              exit 1
+            fi
+            publish "$zip" "bin/windows/contrib/$r" "$(basename "$zip")"
+          done
+
+          # renv reads Linux binaries named like source packages.
+          for folder in artifacts/linux-binary-*; do
+            r=${folder#artifacts/linux-binary-}
+            binary=$(single "$folder" "Rblpapi_*_R_x86_64-pc-linux-gnu.tar.gz")
+            if ! tar -xzOf "$binary" Rblpapi/DESCRIPTION | grep -q "^Built: R $r\."; then
+              echo "::error::$binary was not built with R $r"
+              exit 1
+            fi
+            publish "$binary" "bin/linux/noble/$r/src/contrib" "$(basename "$binary" _R_x86_64-pc-linux-gnu.tar.gz).tar.gz"
+          done
+
+          for folder in $(printf '%s\n' "${changed[@]}" | sort -u); do
+            case "$folder" in
+              src/contrib) args='type = "source"' ;;
+              bin/windows/*) args='type = "win.binary"' ;;
+              bin/linux/*) args='type = "source", fields = "Built"' ;;
+            esac
+            Rscript -e "tools::write_PACKAGES('r-packages/$folder', $args, latestOnly = FALSE, addFiles = TRUE)"
+          done
         shell: bash
 
       - name: Commit and push
