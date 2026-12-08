@@ -126,10 +126,6 @@ jobs:
           token: ${{ secrets.R_PACKAGES_PAT }}
           path: r-packages
 
-      - uses: r-lib/actions/setup-r@v2
-        with:
-          r-version: "4.5"
-
       # Copies each file to its folder, unless the folder already has a file of that name.
       # Then rebuilds the index of each folder that got a new file.
       - name: Add new files and rebuild indexes
@@ -190,7 +186,11 @@ jobs:
               bin/windows/*) args='type = "win.binary"' ;;
               bin/linux/*) args='type = "source", fields = "Built"' ;;
             esac
-            Rscript -e "tools::write_PACKAGES('r-packages/$folder', $args, latestOnly = FALSE, addFiles = TRUE)"
+            # R runs in a container. Installing R on the runner needs the Ubuntu package mirror,
+            # and that download has hung for over 30 minutes several times.
+            docker run --rm \
+              -v "$PWD/r-packages:/r-packages" rocker/r-ver:4.5.2 \
+              Rscript -e "tools::write_PACKAGES('/r-packages/$folder', $args, latestOnly = FALSE, addFiles = TRUE)"
           done
         shell: bash
 
