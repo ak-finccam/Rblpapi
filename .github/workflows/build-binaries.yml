@@ -4,7 +4,10 @@
 #
 #   source tarball   src/contrib
 #   Windows binary   bin/windows/contrib/<R minor version>
-#   Linux binary     bin/linux/noble/<R minor version>/src/contrib (where renv looks for it)
+#   Linux binary     linux/noble/<R minor version>/src/contrib (where renv looks for it)
+#                    and the same file in bin/linux/noble/<R minor version>/src/contrib for
+#                    older finccam-engine branches. renv cannot install an older version from a
+#                    URL that contains /bin/: it maps that URL back to the root of r-packages.
 #
 # The publish job adds only files that do not exist yet. It never replaces a published file.
 # The nix setup of finccam-engine stores the hash of the source tarball, so a rebuilt tarball
@@ -177,14 +180,16 @@ jobs:
               echo "::error::$binary was not built with R $r"
               exit 1
             fi
-            publish "$binary" "bin/linux/noble/$r/src/contrib" "$(basename "$binary" _R_x86_64-pc-linux-gnu.tar.gz).tar.gz"
+            for root in linux/noble bin/linux/noble; do
+              publish "$binary" "$root/$r/src/contrib" "$(basename "$binary" _R_x86_64-pc-linux-gnu.tar.gz).tar.gz"
+            done
           done
 
           for folder in $(printf '%s\n' "${changed[@]}" | sort -u); do
             case "$folder" in
               src/contrib) args='type = "source"' ;;
               bin/windows/*) args='type = "win.binary"' ;;
-              bin/linux/*) args='type = "source", fields = "Built"' ;;
+              bin/linux/* | linux/*) args='type = "source", fields = "Built"' ;;
             esac
             # R runs in a container. Installing R on the runner needs the Ubuntu package mirror,
             # and that download has hung for over 30 minutes several times.
