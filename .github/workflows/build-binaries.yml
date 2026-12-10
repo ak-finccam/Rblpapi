@@ -1,0 +1,225 @@
+# Builds the source tarball, and a Linux binary (Ubuntu Noble) and a Windows binary for each R
+# minor version in the matrices below. Publishes them to ak-finccam/r-packages, a CRAN-like
+# repository:
+#
+#   source tarball   src/contrib
+#   Windows binary   bin/windows/contrib/<R minor version>
+#   Linux binary     linux/noble/<R minor version>/src/contrib (where renv looks for it)
+#                    and the same file in bin/linux/noble/<R minor version>/src/contrib for
+#                    older finccam-engine branches. renv cannot install an older version from a
+#                    URL that contains /bin/: it maps that URL back to the root of r-packages.
+#
+# The publish job adds only files that do not exist yet. It never replaces a published file.
+# The nix setup of finccam-engine stores the hash of the source tarball, so a rebuilt tarball
+# would break it. So:
+#   - To publish a change to the package, raise the version in DESCRIPTION.
+#   - To add binaries for a new R minor version, add it to both matrices and run the workflow.
+#     It publishes the missing binaries of the current version and leaves the rest untouched.
+#
+# Prerequisites:
+#   - Public GitHub repo ak-finccam/r-packages with GitHub Pages enabled
+#     (Settings → Pages → Source: Deploy from a branch → main, /).
+#   - Secret R_PACKAGES_PAT: a GitHub PAT with 'repo' write scope on
+#     ak-finccam/r-packages, added to this repo's Actions secrets.
+
+name: Build and publish R binaries
+
+on:
+  push:
+    branches: [feature/bql-finccam]
+  workflow_dispatch:
+
+# A second run waits for the first, so that it sees the files the first run published.
+concurrency: publish
+
+jobs:
+  build-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: "4.5"
+
+      - name: Install build dependencies
+        run: install.packages(c("Rcpp", "BH", "simplermarkdown"))
+        shell: Rscript {0}
+
+      - name: Build source tarball
+        run: R CMD build .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: "*.tar.gz"
+          if-no-files-found: error
+
+  build-linux-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        # r names the folder in r-packages. r-version is the exact R that builds the binary.
+        # setup-r would otherwise take the newest patch release, and library() warns
+        # "built under R version ..." when the user runs an older patch release.
+        # Keep r-version at the R versions that finccam-engine's renv.lock and its users run.
+        include:
+          - r: "4.5"
+            r-version: "4.5.2"
+          - r: "4.6"
+            r-version: "4.6.1"
+    # The binary is for Ubuntu Noble. Another runner needs another folder in r-packages.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r-version }}
+
+      - name: Install build dependencies
+        run: install.packages(c("Rcpp", "BH", "simplermarkdown"))
+        shell: Rscript {0}
+
+      - name: Build source tarball and install as binary
+        run: |
+          R CMD build .
+          R CMD INSTALL --build Rblpapi_*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binary-${{ matrix.r }}
+          # R CMD INSTALL --build on Linux produces a binary .tar.gz
+          # (distinct from the source tarball — it contains compiled .so files)
+          path: "*_R_x86_64-pc-linux-gnu.tar.gz"
+          if-no-files-found: error
+
+  build-windows-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        # r names the folder in r-packages. r-version is the exact R that builds the binary.
+        # setup-r would otherwise take the newest patch release, and library() warns
+        # "built under R version ..." when the user runs an older patch release.
+        # Keep r-version at the R versions that finccam-engine's renv.lock and its users run.
+        include:
+          - r: "4.5"
+            r-version: "4.5.2"
+          - r: "4.6"
+            r-version: "4.6.1"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r-version }}
+
+      - name: Install build dependencies
+        run: install.packages(c("Rcpp", "BH", "simplermarkdown"))
+        shell: Rscript {0}
+
+      - name: Build and install as binary
+        run: |
+          R CMD build .
+          R CMD INSTALL --build Rblpapi_*.tar.gz
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binary-${{ matrix.r }}
+          path: "*.zip"
+          if-no-files-found: error
+
+  publish:
+    needs: [build-source, build-linux-binary, build-windows-binary]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ak-finccam/r-packages
+          token: ${{ secrets.R_PACKAGES_PAT }}
+          path: r-packages
+
+      # Copies each file to its folder, unless the folder already has a file of that name.
+      # Then rebuilds the index of each folder that got a new file.
+      - name: Add new files and rebuild indexes
+        run: |
+          shopt -s nullglob
+          changed=()
+
+          # $1: the file to publish. $2: the folder in r-packages. $3: its name there.
+          publish() {
+            local target="r-packages/$2/$3"
+            if [ -e "$target" ]; then
+              echo "::notice::$2/$3 is already published. It stays unchanged."
+              return
+            fi
+            mkdir -p "r-packages/$2"
+            cp "$1" "$target"
+            echo "Published $2/$3"
+            changed+=("$2")
+          }
+
+          # $1: the artifact folder. Fails unless it holds exactly one file of the given pattern.
+          single() {
+            local files=("$1"/$2)
+            if [ "${#files[@]}" -ne 1 ]; then
+              echo "::error::Expected one $2 in $1, found ${#files[@]}" >&2
+              exit 1
+            fi
+            echo "${files[0]}"
+          }
+
+          source=$(single artifacts/source "Rblpapi_*.tar.gz")
+          publish "$source" src/contrib "$(basename "$source")"
+
+          for folder in artifacts/windows-binary-*; do
+            r=${folder#artifacts/windows-binary-}
+            zip=$(single "$folder" "Rblpapi_*.zip")
+            if ! unzip -p "$zip" Rblpapi/DESCRIPTION | grep -q "^Built: R $r\."; then
+              echo "::error::$zip was not built with R $r"
+              exit 1
+            fi
+            publish "$zip" "bin/windows/contrib/$r" "$(basename "$zip")"
+          done
+
+          # renv reads Linux binaries named like source packages.
+          for folder in artifacts/linux-binary-*; do
+            r=${folder#artifacts/linux-binary-}
+            binary=$(single "$folder" "Rblpapi_*_R_x86_64-pc-linux-gnu.tar.gz")
+            if ! tar -xzOf "$binary" Rblpapi/DESCRIPTION | grep -q "^Built: R $r\."; then
+              echo "::error::$binary was not built with R $r"
+              exit 1
+            fi
+            for root in linux/noble bin/linux/noble; do
+              publish "$binary" "$root/$r/src/contrib" "$(basename "$binary" _R_x86_64-pc-linux-gnu.tar.gz).tar.gz"
+            done
+          done
+
+          for folder in $(printf '%s\n' "${changed[@]}" | sort -u); do
+            case "$folder" in
+              src/contrib) args='type = "source"' ;;
+              bin/windows/*) args='type = "win.binary"' ;;
+              bin/linux/* | linux/*) args='type = "source", fields = "Built"' ;;
+            esac
+            # R runs in a container. Installing R on the runner needs the Ubuntu package mirror,
+            # and that download has hung for over 30 minutes several times.
+            docker run --rm \
+              -v "$PWD/r-packages:/r-packages" rocker/r-ver:4.5.2 \
+              Rscript -e "tools::write_PACKAGES('/r-packages/$folder', $args, latestOnly = FALSE, addFiles = TRUE)"
+          done
+        shell: bash
+
+      - name: Commit and push
+        run: |
+          cd r-packages
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --staged --quiet || git commit -m "chore: publish Rblpapi binaries ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+          git push
